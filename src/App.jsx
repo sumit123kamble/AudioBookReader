@@ -162,6 +162,14 @@ function App() {
 
   const [voices, setVoices] = useState([]);
   const [voiceName, setVoiceName] = useState('');
+  const [ttsEngine, setTtsEngine] = useState('browser');
+  const [kokoroVoice, setKokoroVoice] = useState('af_heart');
+  const [kokoroLoading, setKokoroLoading] = useState(false);
+  const [kokoroProgress, setKokoroProgress] = useState('');
+  const [audioUrl, setAudioUrl] = useState('');
+  const [isGeneratingDownload, setIsGeneratingDownload] = useState(false);
+  const [generationProgress, setGenerationProgress] = useState(0);
+  const [generationStatus, setGenerationStatus] = useState('');
   const [rate, setRate] = useState(1);
   const [pitch, setPitch] = useState(1);
   const [volume, setVolume] = useState(1);
@@ -186,6 +194,12 @@ function App() {
   const settingsRef = useRef({});
   const sentenceIndexRef = useRef(0);
   const currentIdRef = useRef(currentId);
+  const kokoroTtsRef = useRef(null);
+  const kokoroLoadingRef = useRef(null);
+  const kokoroAudioRef = useRef(null);
+  const kokoroUrlRef = useRef(null);
+  const generationWorkerRef = useRef(null);
+  const downloadUrlRef = useRef(null);
 
   const sentences = getSentenceSegments(text);
   const wordCount = text.trim()
@@ -194,6 +208,21 @@ function App() {
 
   const characterCount = text.length;
   const progress = getProgress(sentenceIndex, sentences.length);
+
+  const clearGeneratedAudio = useCallback(() => {
+    generationWorkerRef.current?.terminate();
+    generationWorkerRef.current = null;
+    setIsGeneratingDownload(false);
+
+    if (downloadUrlRef.current) {
+      URL.revokeObjectURL(downloadUrlRef.current);
+      downloadUrlRef.current = null;
+    }
+
+    setAudioUrl('');
+    setGenerationProgress(0);
+    setGenerationStatus('');
+  }, []);
 
   const isHistoryPage =
     new URLSearchParams(window.location.search).get('view') === 'history';
@@ -305,6 +334,7 @@ function App() {
         }
 
         stopSpeech();
+        clearGeneratedAudio();
 
         setTitle(document.title || 'Untitled document');
         setText(document.text || '');
@@ -328,7 +358,7 @@ function App() {
 
     // Loading should happen when the URL document ID changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [requestedDocumentId]);
+  }, [requestedDocumentId, clearGeneratedAudio]);
 
   /*
    * Autosave the current document to IndexedDB.
@@ -383,6 +413,17 @@ function App() {
       timerRef.current = null;
     }
 
+    if (kokoroAudioRef.current) {
+      kokoroAudioRef.current.pause();
+      kokoroAudioRef.current.src = '';
+      kokoroAudioRef.current = null;
+    }
+
+    if (kokoroUrlRef.current) {
+      URL.revokeObjectURL(kokoroUrlRef.current);
+      kokoroUrlRef.current = null;
+    }
+
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -403,10 +444,74 @@ function App() {
         window.clearTimeout(timerRef.current);
       }
 
+      if (kokoroAudioRef.current) {
+        kokoroAudioRef.current.pause();
+      }
+
+      if (kokoroUrlRef.current) {
+        URL.revokeObjectURL(kokoroUrlRef.current);
+      }
+
+      generationWorkerRef.current?.terminate();
+
+      if (downloadUrlRef.current) {
+        URL.revokeObjectURL(downloadUrlRef.current);
+      }
+
       if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
+  }, []);
+
+  const loadKokoro = useCallback(async () => {
+    if (kokoroTtsRef.current) return kokoroTtsRef.current;
+    if (kokoroLoadingRef.current) return kokoroLoadingRef.current;
+
+    setKokoroLoading(true);
+    setKokoroProgress('Loading Kokoro model…');
+
+    kokoroLoadingRef.current = (async () => {
+      const { KokoroTTS } = await import('kokoro-js');
+      const supportsWebGpu =
+        'navigator' in globalThis &&
+        'gpu' in navigator;
+      const device = supportsWebGpu ? 'webgpu' : 'wasm';
+
+      return KokoroTTS.from_pretrained(
+        'onnx-community/Kokoro-82M-v1.0-ONNX',
+        {
+          dtype: supportsWebGpu ? 'fp32' : 'q4',
+          device,
+          progress_callback: (progress) => {
+            if (!progress || typeof progress !== 'object') return;
+
+            const percent =
+              typeof progress.progress === 'number'
+                ? ` (${Math.round(progress.progress)}%)`
+                : '';
+            setKokoroProgress(
+              `${progress.status || 'Loading Kokoro model'}${percent}`
+            );
+          },
+        }
+      );
+    })();
+
+    try {
+      const tts = await kokoroLoadingRef.current;
+      setKokoroProgress('Preparing Kokoro voice…');
+      await tts.generate('Ready.', {
+        voice: 'af_heart',
+        speed: 1,
+      });
+      kokoroTtsRef.current = tts;
+      setKokoroProgress('');
+      return tts;
+    } finally {
+      kokoroLoadingRef.current = null;
+      setKokoroLoading(false);
+    }
   }, []);
 
   /*
@@ -417,7 +522,7 @@ function App() {
    */
   const speakFrom = useCallback(
     (startIndex, startOffset = 0) => {
-      if (!('speechSynthesis' in window)) {
+      if (ttsEngine === 'browser' && !('speechSynthesis' in window)) {
         setError('Speech synthesis is not available in this browser.');
         return;
       }
@@ -447,6 +552,133 @@ function App() {
       setSentenceIndex(safeStart);
       setActiveWord(null);
       setStatus('Reading');
+
+      if (ttsEngine === 'kokoro') {
+        const speakKokoroNext = async (index, offset = 0) => {
+          if (runId !== runIdRef.current) return;
+
+          if (index >= sentenceSnapshot.length) {
+            speakingRef.current = false;
+            pausedRef.current = false;
+            setSpeaking(false);
+            setPaused(false);
+            setActiveWord(null);
+            setStatus('Finished reading');
+            setSentenceIndex(Math.max(0, sentenceSnapshot.length - 1));
+            return;
+          }
+
+          const segment = sentenceSnapshot[index];
+          const safeOffset = Math.max(0, Math.min(offset, segment.text.length));
+          const spokenText = segment.text.slice(safeOffset);
+
+          if (!spokenText.trim()) {
+            await speakKokoroNext(index + 1, 0);
+            return;
+          }
+
+          setSentenceIndex(index);
+          setActiveWord(null);
+          setStatus(kokoroLoadingRef.current ? 'Loading Kokoro model…' : 'Reading');
+
+          try {
+            const tts = await loadKokoro();
+            if (runId !== runIdRef.current) return;
+
+            setStatus('Reading');
+            let chunkSearchOffset = 0;
+            let playedChunk = false;
+
+            for await (const chunk of tts.stream(spokenText, {
+              voice: kokoroVoice,
+              speed: Number(settings.rate) || 1,
+            })) {
+              if (runId !== runIdRef.current) break;
+
+              const chunkText = typeof chunk.text === 'string'
+                ? chunk.text
+                : '';
+              const localChunkOffset = chunkText
+                ? spokenText.indexOf(chunkText, chunkSearchOffset)
+                : -1;
+              const resolvedChunkOffset =
+                localChunkOffset >= 0 ? localChunkOffset : chunkSearchOffset;
+              if (localChunkOffset >= 0) {
+                chunkSearchOffset = localChunkOffset + chunkText.length;
+              }
+
+              const url = URL.createObjectURL(chunk.audio.toBlob());
+              kokoroUrlRef.current = url;
+
+              const audio = new Audio(url);
+              kokoroAudioRef.current = audio;
+              audio.volume = Number(settings.volume) || 0;
+              playedChunk = true;
+
+              const updateWordHighlight = () => {
+                if (runId !== runIdRef.current) return;
+
+                const duration = audio.duration;
+                if (!Number.isFinite(duration) || duration <= 0) return;
+
+                const ratio = Math.max(0, Math.min(1, audio.currentTime / duration));
+                const chunkMatches = [...chunkText.matchAll(/\S+/g)];
+                if (!chunkMatches.length) return;
+
+                const matchIndex = Math.min(
+                  chunkMatches.length - 1,
+                  Math.floor(ratio * chunkMatches.length)
+                );
+                const match = chunkMatches[matchIndex];
+                const wordStart = safeOffset + resolvedChunkOffset + match.index;
+                const wordEnd = wordStart + match[0].length;
+
+                setActiveWord({
+                  sentenceIndex: index,
+                  start: wordStart,
+                  end: wordEnd,
+                });
+              };
+
+              audio.ontimeupdate = updateWordHighlight;
+
+              await new Promise((resolve) => {
+                audio.onended = () => resolve();
+                audio.onerror = () => resolve();
+                audio.play().catch(() => resolve());
+              });
+
+              if (runId !== runIdRef.current) return;
+
+              if (kokoroUrlRef.current === url) {
+                URL.revokeObjectURL(url);
+                kokoroUrlRef.current = null;
+              }
+              kokoroAudioRef.current = null;
+            }
+
+            if (runId !== runIdRef.current) return;
+            if (playedChunk) {
+              setActiveWord(null);
+              setSentenceIndex(index + 1);
+              await speakKokoroNext(index + 1, 0);
+            }
+          } catch (err) {
+            if (runId !== runIdRef.current) return;
+            console.error('Kokoro playback failed:', err);
+            speakingRef.current = false;
+            pausedRef.current = false;
+            setSpeaking(false);
+            setPaused(false);
+            setActiveWord(null);
+            setStatus('Playback error');
+            setError('Kokoro could not load or generate speech.');
+          }
+        };
+
+        speakKokoroNext(safeStart, startOffset);
+        return;
+      }
 
       const speakNext = (index, offset = 0) => {
         if (runId !== runIdRef.current) return;
@@ -555,7 +787,7 @@ function App() {
 
       speakNext(safeStart, startOffset);
     },
-    [sentences, voices, stopSpeech]
+    [sentences, voices, stopSpeech, ttsEngine, kokoroVoice, loadKokoro]
   );
 
   /*
@@ -564,12 +796,34 @@ function App() {
    * Otherwise, use the cursor position.
    */
   const handlePlay = () => {
-    if (!('speechSynthesis' in window)) {
-      setError('Speech synthesis is not supported in this browser.');
-      return;
+    if (ttsEngine === 'kokoro') {
+      if (pausedRef.current && kokoroAudioRef.current) {
+        kokoroAudioRef.current.play();
+        pausedRef.current = false;
+        setPaused(false);
+        setStatus('Reading');
+        return;
+      }
+
+      if (speakingRef.current && kokoroAudioRef.current) {
+        kokoroAudioRef.current.pause();
+        pausedRef.current = true;
+        setPaused(true);
+        setStatus('Paused');
+        return;
+      }
     }
 
-    if (pausedRef.current) {
+    if (!('speechSynthesis' in window)) {
+      if (ttsEngine === 'kokoro') {
+        // Kokoro runs independently of the browser Speech Synthesis API.
+      } else {
+      setError('Speech synthesis is not supported in this browser.');
+      return;
+      }
+    }
+
+    if (ttsEngine === 'browser' && pausedRef.current) {
       window.speechSynthesis.resume();
 
       pausedRef.current = false;
@@ -579,7 +833,7 @@ function App() {
       return;
     }
 
-    if (speakingRef.current) {
+    if (ttsEngine === 'browser' && speakingRef.current) {
       window.speechSynthesis.pause();
 
       pausedRef.current = true;
@@ -641,6 +895,79 @@ function App() {
     speakFrom(fallbackIndex, 0);
   };
 
+  const handleGenerateDownload = () => {
+    if (!text.trim()) {
+      setError('Add some text before generating an audiobook.');
+      return;
+    }
+
+    clearGeneratedAudio();
+    setError('');
+    setIsGeneratingDownload(true);
+    setGenerationStatus('Starting audio generation…');
+
+    generationWorkerRef.current?.terminate();
+    const worker = new Worker(new URL('./ttsWorker.js', import.meta.url), {
+      type: 'module',
+    });
+    generationWorkerRef.current = worker;
+
+    worker.onmessage = (event) => {
+      const message = event.data;
+
+      if (message.type === 'status') {
+        setGenerationStatus(message.message || 'Preparing Kokoro…');
+        if (typeof message.progress === 'number') {
+          setGenerationProgress(Math.min(99, Math.round(message.progress)));
+        }
+        return;
+      }
+
+      if (message.type === 'progress') {
+        setGenerationProgress(message.progress);
+        setGenerationStatus(message.message);
+        return;
+      }
+
+      if (message.type === 'complete') {
+        const url = URL.createObjectURL(
+          new Blob([message.wav], { type: 'audio/wav' })
+        );
+        downloadUrlRef.current = url;
+        setAudioUrl(url);
+        setGenerationProgress(100);
+        setGenerationStatus('Audiobook ready');
+        setIsGeneratingDownload(false);
+        worker.terminate();
+        generationWorkerRef.current = null;
+        return;
+      }
+
+      if (message.type === 'error') {
+        setError(message.message || 'Could not generate the audiobook.');
+        setIsGeneratingDownload(false);
+        setGenerationStatus('');
+        worker.terminate();
+        generationWorkerRef.current = null;
+      }
+    };
+
+    worker.onerror = (event) => {
+      console.error('Audiobook worker failed:', event.message);
+      setError('Audiobook generation failed. Please try again.');
+      setIsGeneratingDownload(false);
+      setGenerationStatus('');
+      worker.terminate();
+      generationWorkerRef.current = null;
+    };
+
+    worker.postMessage({
+      text,
+      voice: kokoroVoice,
+      speed: Number(rate) || 1,
+    });
+  };
+
   const handleStop = () => {
     stopSpeech();
     setStatus('Stopped');
@@ -666,6 +993,7 @@ function App() {
 
   const handleNewDocument = () => {
     stopSpeech();
+    clearGeneratedAudio();
 
     const newId = makeId();
 
@@ -682,6 +1010,7 @@ function App() {
 
   const handleOpenDocument = (document) => {
     stopSpeech();
+    clearGeneratedAudio();
 
     setCurrentId(document.id);
     setTitle(document.title || 'Untitled document');
@@ -706,6 +1035,7 @@ function App() {
     try {
       if (id === currentId) {
         stopSpeech();
+        clearGeneratedAudio();
       }
 
       await deleteDocument(id);
@@ -775,6 +1105,7 @@ function App() {
       }
 
       stopSpeech();
+      clearGeneratedAudio();
 
       setText(extractedText);
       setTitle(file.name.replace(/\.pdf$/i, '') || 'Imported PDF');
@@ -1027,6 +1358,7 @@ function App() {
               className="reading-text"
               value={text}
               onChange={(event) => {
+                clearGeneratedAudio();
                 setText(event.target.value);
                 setSentenceIndex(0);
                 setActiveWord(null);
@@ -1044,6 +1376,7 @@ function App() {
                 className="text-button"
                 onClick={() => {
                   stopSpeech();
+                  clearGeneratedAudio();
                   setText('');
                   setSentenceIndex(0);
                   setActiveWord(null);
@@ -1133,6 +1466,51 @@ function App() {
                 Select a word in the editor to start from that word.
                 Word highlighting depends on your browser's speech support.
               </p>
+
+              {ttsEngine === 'kokoro' && (
+                <div className="audiobook-export">
+                  <button
+                    className="secondary-button"
+                    onClick={handleGenerateDownload}
+                    disabled={!text.trim() || isGeneratingDownload}
+                  >
+                    {isGeneratingDownload
+                      ? 'Generating audiobook…'
+                      : 'Generate audiobook'}
+                  </button>
+
+                  {isGeneratingDownload && (
+                    <div className="audiobook-generation" role="status" aria-live="polite">
+                      <span>{generationStatus}</span>
+                      <div
+                        className="progress-track"
+                        role="progressbar"
+                        aria-label="Audiobook generation progress"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={generationProgress}
+                      >
+                        <span style={{ width: `${generationProgress}%` }} />
+                      </div>
+                    </div>
+                  )}
+
+                  {audioUrl && (
+                    <div className="generated-audio">
+                      <audio controls src={audioUrl}>
+                        Your browser does not support audio playback.
+                      </audio>
+                      <a
+                        className="secondary-button"
+                        href={audioUrl}
+                        download={`${title.trim() || 'audiobook'}.wav`}
+                      >
+                        Download Audio (.wav)
+                      </a>
+                    </div>
+                  )}
+                </div>
+              )}
             </section>
 
             {/* Read-along view: the textarea stays editable above. */}
@@ -1204,30 +1582,89 @@ function App() {
               <div className="settings-icon">⚙</div>
             </div>
 
+            <label className="field-label" htmlFor="tts-engine-select">
+              Speech engine
+            </label>
+
+            <select
+              id="tts-engine-select"
+              className="select-input"
+              value={ttsEngine}
+              onChange={(event) => {
+                const nextEngine = event.target.value;
+                stopSpeech();
+                setTtsEngine(nextEngine);
+                setStatus('Ready to read');
+
+                if (nextEngine === 'kokoro') {
+                  loadKokoro().catch((err) => {
+                    console.error('Kokoro model preload failed:', err);
+                    setError('Kokoro could not load. Check browser and network support.');
+                  });
+                }
+              }}
+            >
+              <option value="browser">Browser voices</option>
+              <option value="kokoro">Kokoro 82M (local AI voice)</option>
+            </select>
+
             <label className="field-label" htmlFor="voice-select">
               Voice
             </label>
 
-            <select
-              id="voice-select"
-              className="select-input"
-              value={voiceName}
-              onChange={(event) => setVoiceName(event.target.value)}
-            >
-              {voices.length === 0 && (
-                <option value="">Loading voices…</option>
-              )}
+            {ttsEngine === 'kokoro' ? (
+              <select
+                id="voice-select"
+                className="select-input"
+                value={kokoroVoice}
+                onChange={(event) => {
+                  clearGeneratedAudio();
+                  setKokoroVoice(event.target.value);
+                }}
+              >
+                <option value="af_heart">af_heart - American English (Heart)</option>
+                <option value="af_bella">af_bella - American English (Bella)</option>
+                <option value="af_nicole">af_nicole - American English (Nicole)</option>
+                <option value="af_sarah">af_sarah - American English (Sarah)</option>
+                <option value="af_sky">af_sky - American English (Sky)</option>
+                <option value="am_adam">am_adam - American English (Adam)</option>
+                <option value="am_michael">am_michael - American English (Michael)</option>
+                <option value="am_puck">am_puck - American English (Puck)</option>
+                <option value="bf_emma">bf_emma - British English (Emma)</option>
+                <option value="bf_isabella">bf_isabella - British English (Isabella)</option>
+                <option value="bm_daniel">bm_daniel - British English (Daniel)</option>
+                <option value="bm_george">bm_george - British English (George)</option>
+              </select>
+            ) : (
+              <select
+                id="voice-select"
+                className="select-input"
+                value={voiceName}
+                onChange={(event) => setVoiceName(event.target.value)}
+              >
+                {voices.length === 0 && (
+                  <option value="">Loading voices…</option>
+                )}
 
-              {voices.map((voice) => (
-                <option key={`${voice.name}-${voice.lang}`} value={voice.name}>
-                  {voice.name} ({voice.lang})
-                </option>
-              ))}
-            </select>
+                {voices.map((voice) => (
+                  <option key={`${voice.name}-${voice.lang}`} value={voice.name}>
+                    {voice.name} ({voice.lang})
+                  </option>
+                ))}
+              </select>
+            )}
 
             <p className="help-text">
-              Available voices depend on your browser and operating system.
+              {ttsEngine === 'kokoro'
+                ? 'Kokoro downloads its model once, then runs locally in this browser.'
+                : 'Available voices depend on your browser and operating system.'}
             </p>
+
+            {kokoroLoading && (
+              <p className="help-text" role="status">
+                {kokoroProgress || 'Loading Kokoro model…'}
+              </p>
+            )}
 
             <div className="setting-block">
               <div className="setting-label">
@@ -1242,7 +1679,10 @@ function App() {
                 max="2"
                 step="0.1"
                 value={rate}
-                onChange={(event) => setRate(Number(event.target.value))}
+                onChange={(event) => {
+                  clearGeneratedAudio();
+                  setRate(Number(event.target.value));
+                }}
               />
 
               <div className="range-labels">
@@ -1298,6 +1738,7 @@ function App() {
             <button
               className="secondary-button full-width"
               onClick={() => {
+                clearGeneratedAudio();
                 setRate(1);
                 setPitch(1);
                 setVolume(1);

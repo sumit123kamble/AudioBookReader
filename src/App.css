@@ -532,6 +532,35 @@ h2 {
   text-align: center;
 }
 
+.audiobook-export {
+  display: grid;
+  justify-items: center;
+  gap: 12px;
+  margin-top: 18px;
+}
+
+.audiobook-generation {
+  width: min(100%, 420px);
+  color: var(--muted);
+  font-size: 11px;
+  text-align: center;
+}
+
+.audiobook-generation .progress-track {
+  margin-top: 8px;
+}
+
+.generated-audio {
+  display: grid;
+  width: min(100%, 520px);
+  justify-items: center;
+  gap: 10px;
+}
+
+.generated-audio audio {
+  width: 100%;
+}
+
 /* Live reading surface */
 
 .read-along {
