@@ -140,6 +140,30 @@ async function deleteDocument(id) {
   });
 }
 
+async function clearAllDocuments() {
+  const db = await openDatabase();
+
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE_NAME, 'readwrite');
+    transaction.objectStore(STORE_NAME).clear();
+
+    transaction.oncomplete = () => {
+      db.close();
+      resolve();
+    };
+
+    transaction.onerror = () => {
+      db.close();
+      reject(transaction.error);
+    };
+
+    transaction.onabort = () => {
+      db.close();
+      reject(transaction.error);
+    };
+  });
+}
+
 function formatDate(timestamp) {
   if (!timestamp) return 'Recently saved';
 
@@ -152,6 +176,30 @@ function formatDate(timestamp) {
 function getProgress(index, total) {
   if (!total) return 0;
   return Math.min(100, Math.round(((index + 1) / total) * 100));
+}
+// A page with fewer characters than this is treated as "scanned" and sent to OCR.
+const MIN_TEXT_CHARS_PER_PAGE = 25;
+
+/*
+ * Render one PDF page onto an off-screen canvas, then run OCR on it.
+ */
+async function ocrPdfPage(page, ocrWorker) {
+  const viewport = page.getViewport({ scale: 2 }); // 2x gives OCR sharper text
+  const canvas = document.createElement('canvas');
+  const context = canvas.getContext('2d');
+
+  canvas.width = Math.floor(viewport.width);
+  canvas.height = Math.floor(viewport.height);
+
+  await page.render({ canvas, canvasContext: context, viewport }).promise;
+
+  const result = await ocrWorker.recognize(canvas);
+
+  // Release the canvas memory right away (matters for long PDFs).
+  canvas.width = 0;
+  canvas.height = 0;
+
+  return result.data.text.trim();
 }
 
 function App() {
@@ -181,9 +229,14 @@ function App() {
 
   const [status, setStatus] = useState('Ready to read');
   const [error, setError] = useState('');
+  const [isClearingHistory, setIsClearingHistory] = useState(false);
   const [isImportingPdf, setIsImportingPdf] = useState(false);
+  const [isImportingImage, setIsImportingImage] = useState(false);
+  const [imageImportProgress, setImageImportProgress] = useState(0);
+  const [imageImportStatus, setImageImportStatus] = useState('');
 
   const pdfInputRef = useRef(null);
+  const imageInputRef = useRef(null);
   const textRef = useRef(null);
   const activeSentenceRef = useRef(null);
 
@@ -364,7 +417,7 @@ function App() {
    * Autosave the current document to IndexedDB.
    */
   useEffect(() => {
-    if (isHistoryPage || requestedDocumentId) return;
+    if (isHistoryPage) return;
 
     const timeout = window.setTimeout(async () => {
       try {
@@ -476,25 +529,44 @@ function App() {
       const supportsWebGpu =
         'navigator' in globalThis &&
         'gpu' in navigator;
-      const device = supportsWebGpu ? 'webgpu' : 'wasm';
 
+      const loadOptions = (device) => ({
+        dtype: device === 'webgpu' ? 'fp32' : 'q4',
+        device,
+        progress_callback: (progress) => {
+          if (!progress || typeof progress !== 'object') return;
+
+          const percent =
+            typeof progress.progress === 'number'
+              ? ` (${Math.round(progress.progress)}%)`
+              : '';
+          setKokoroProgress(
+            `${progress.status || 'Loading Kokoro model'}${percent}`
+          );
+        },
+      });
+
+      if (supportsWebGpu) {
+        try {
+          const adapter = await navigator.gpu.requestAdapter();
+          if (adapter) {
+            return await KokoroTTS.from_pretrained(
+              'onnx-community/Kokoro-82M-v1.0-ONNX',
+              loadOptions('webgpu')
+            );
+          }
+        } catch (err) {
+          console.warn(
+            'Kokoro WebGPU initialization failed; falling back to WASM.',
+            err
+          );
+        }
+      }
+
+      setKokoroProgress('Loading Kokoro model with WASM…');
       return KokoroTTS.from_pretrained(
         'onnx-community/Kokoro-82M-v1.0-ONNX',
-        {
-          dtype: supportsWebGpu ? 'fp32' : 'q4',
-          device,
-          progress_callback: (progress) => {
-            if (!progress || typeof progress !== 'object') return;
-
-            const percent =
-              typeof progress.progress === 'number'
-                ? ` (${Math.round(progress.progress)}%)`
-                : '';
-            setKokoroProgress(
-              `${progress.status || 'Loading Kokoro model'}${percent}`
-            );
-          },
-        }
+        loadOptions('wasm')
       );
     })();
 
@@ -659,6 +731,10 @@ function App() {
 
             if (runId !== runIdRef.current) return;
             if (playedChunk) {
+              setActiveWord(null);
+              setSentenceIndex(index + 1);
+              await speakKokoroNext(index + 1, 0);
+            } else {
               setActiveWord(null);
               setSentenceIndex(index + 1);
               await speakKokoroNext(index + 1, 0);
@@ -1030,6 +1106,7 @@ function App() {
   };
 
   const handleDeleteDocument = async (id) => {
+    if (isClearingHistory) return;
     if (!window.confirm('Delete this saved document?')) return;
 
     try {
@@ -1056,70 +1133,223 @@ function App() {
     }
   };
 
-  const handleImportPdf = async (event) => {
-    const file = event.target.files?.[0];
+  const handleClearHistory = async () => {
+    if (!documents.length || isClearingHistory) return;
 
-    // Allow importing the same file again later.
-    event.target.value = '';
+    const confirmed = window.confirm(
+      `Delete all ${documents.length} saved documents? This cannot be undone.`
+    );
+    if (!confirmed) return;
 
-    if (!file) return;
-
-    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
-      setError('Please choose a PDF file.');
-      return;
-    }
-
-    setIsImportingPdf(true);
+    setIsClearingHistory(true);
     setError('');
 
     try {
-      const buffer = await file.arrayBuffer();
-      const pdf = await pdfjsLib.getDocument({
-        data: new Uint8Array(buffer),
-      }).promise;
+      await clearAllDocuments();
+      setDocuments([]);
+    } catch (err) {
+      console.error('Could not clear saved documents:', err);
+      setError('Could not clear the saved documents. Please try again.');
+    } finally {
+      setIsClearingHistory(false);
+    }
+  };
 
-      const pages = [];
+  const handleImportPdf = async (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = '';
 
-      for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
-        const page = await pdf.getPage(pageNumber);
-        const content = await page.getTextContent();
+  if (!file) return;
 
-        const pageText = content.items
-          .map((item) => ('str' in item ? item.str : ''))
-          .join(' ')
-          .replace(/[ \t]+/g, ' ')
-          .trim();
+  if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
+    setError('Please choose a PDF file.');
+    return;
+  }
 
-        if (pageText) {
-          pages.push(pageText);
+  setIsImportingPdf(true);
+  setImageImportProgress(0);
+  setImageImportStatus('Reading PDF…');
+  setError('');
+
+  let ocrWorker = null;
+  let pdf = null;
+
+  try {
+    const buffer = await file.arrayBuffer();
+    pdf = await pdfjsLib.getDocument({
+      data: new Uint8Array(buffer),
+    }).promise;
+
+    const pages = [];
+    let ocrPageCount = 0;
+
+    for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
+      setImageImportStatus(`Reading page ${pageNumber} of ${pdf.numPages}…`);
+      setImageImportProgress(Math.round(((pageNumber - 1) / pdf.numPages) * 100));
+
+      const page = await pdf.getPage(pageNumber);
+      const content = await page.getTextContent();
+
+      let pageText = content.items
+        .map((item) => ('str' in item ? item.str : ''))
+        .join(' ')
+        .replace(/[ \t]+/g, ' ')
+        .trim();
+
+      // Little or no embedded text means a scanned page, so fall back to OCR.
+      if (pageText.length < MIN_TEXT_CHARS_PER_PAGE) {
+        if (!ocrWorker) {
+          setImageImportStatus('Loading OCR engine…');
+          const { createWorker } = await import('tesseract.js');
+          ocrWorker = await createWorker('eng');
+        }
+
+        setImageImportStatus(
+          `Scanned page detected. Running OCR on page ${pageNumber} of ${pdf.numPages}…`
+        );
+
+        const ocrText = await ocrPdfPage(page, ocrWorker);
+        if (ocrText) {
+          pageText = ocrText;
+          ocrPageCount += 1;
         }
       }
 
-      const extractedText = pages.join('\n\n');
+      page.cleanup();
 
-      if (!extractedText.trim()) {
-        setError(
-          'No selectable text was found in this PDF. Scanned or image-only PDFs are not supported.'
+      if (pageText) {
+        pages.push(pageText);
+      }
+    }
+
+    const extractedText = pages.join('\n\n');
+
+    if (!extractedText.trim()) {
+      setError('No text could be found in this PDF, even with OCR.');
+      return;
+    }
+
+    stopSpeech();
+    clearGeneratedAudio();
+
+    setText(extractedText);
+    setTitle(file.name.replace(/\.pdf$/i, '') || 'Imported PDF');
+    setCurrentId(makeId());
+    setSentenceIndex(0);
+    setActiveWord(null);
+    setStatus(
+      ocrPageCount > 0
+        ? `PDF imported (${ocrPageCount} page${ocrPageCount === 1 ? '' : 's'} read with OCR)`
+        : 'PDF imported'
+    );
+
+    window.history.pushState({}, '', window.location.pathname);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  } catch (err) {
+    console.error('PDF import failed:', err);
+    setError('Could not read this PDF. Please check that the file is valid.');
+  } finally {
+    if (ocrWorker) {
+      await ocrWorker.terminate();
+    }
+    if (pdf) {
+      pdf.destroy();
+    }
+    setIsImportingPdf(false);
+    setImageImportStatus('');
+    setImageImportProgress(0);
+  }
+};
+
+  const handleImportImages = async (event) => {
+    const files = Array.from(event.target.files || []);
+    event.target.value = '';
+
+    if (!files.length) return;
+
+    if (
+      files.some(
+        (file) =>
+          !file.type.startsWith('image/') &&
+          !/\.(avif|bmp|gif|jpe?g|png|tiff?|webp)$/i.test(file.name)
+      )
+    ) {
+      setError('Please choose image files.');
+      return;
+    }
+
+    setIsImportingImage(true);
+    setImageImportProgress(0);
+    setImageImportStatus('Loading OCR engine…');
+    setError('');
+
+    let worker;
+    let currentImageIndex = 0;
+
+    try {
+      const { createWorker } = await import('tesseract.js');
+      worker = await createWorker('eng', 1, {
+        logger: (message) => {
+          if (typeof message.progress === 'number') {
+            const overallProgress =
+              ((currentImageIndex + message.progress) / files.length) * 100;
+            setImageImportProgress(Math.round(overallProgress));
+          }
+
+          setImageImportStatus(
+            `Image ${currentImageIndex + 1} of ${files.length}: ${message.status || 'Recognizing text…'}`
+          );
+        },
+      });
+
+      const extractedTexts = [];
+
+      for (let index = 0; index < files.length; index += 1) {
+        currentImageIndex = index;
+        setImageImportStatus(`Recognizing image ${index + 1} of ${files.length}…`);
+        const result = await worker.recognize(files[index]);
+        const recognizedText = result.data.text.trim();
+
+        if (recognizedText) {
+          extractedTexts.push(recognizedText);
+        }
+
+        setImageImportProgress(
+          Math.round(((index + 1) / files.length) * 100)
         );
+      }
+
+      const extractedText = extractedTexts.join('\n\n');
+
+      if (!extractedText) {
+        setError('No readable text was found in the selected image(s).');
         return;
       }
 
       stopSpeech();
       clearGeneratedAudio();
-
       setText(extractedText);
-      setTitle(file.name.replace(/\.pdf$/i, '') || 'Imported PDF');
+      setTitle(
+        files.length === 1
+          ? files[0].name.replace(/\.[^.]+$/, '') || 'Imported image'
+          : 'Imported images'
+      );
       setCurrentId(makeId());
       setSentenceIndex(0);
       setActiveWord(null);
-      setStatus('PDF imported');
-
+      setStatus('Image text imported');
+      window.history.pushState({}, '', window.location.pathname);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
-      console.error('PDF import failed:', err);
-      setError('Could not read this PDF. Please check that the file is valid.');
+      console.error('Image text recognition failed:', err);
+      setError('Could not recognize text in the selected image(s).');
     } finally {
-      setIsImportingPdf(false);
+      if (worker) {
+        await worker.terminate();
+      }
+
+      setIsImportingImage(false);
+      setImageImportStatus('');
     }
   };
 
@@ -1185,6 +1415,12 @@ function App() {
         </header>
 
         <main className="history-content">
+          {error && (
+            <div className="error-message" role="alert">
+              {error}
+            </div>
+          )}
+
           <div className="section-heading">
             <div>
               <p className="eyebrow">YOUR LIBRARY</p>
@@ -1193,6 +1429,16 @@ function App() {
                 Your documents are saved locally in this browser.
               </p>
             </div>
+
+            {documents.length > 0 && (
+              <button
+                className="secondary-button clear-history-button"
+                onClick={handleClearHistory}
+                disabled={isClearingHistory}
+              >
+                {isClearingHistory ? 'Clearing history…' : 'Clear all history'}
+              </button>
+            )}
           </div>
 
           {documents.length === 0 ? (
@@ -1218,6 +1464,7 @@ function App() {
                     <button
                       className="history-open"
                       onClick={() => handleOpenDocument(document)}
+                      disabled={isClearingHistory}
                     >
                       <span className="document-icon">▤</span>
 
@@ -1244,6 +1491,7 @@ function App() {
                       aria-label={`Delete ${document.title || 'document'}`}
                       title="Delete document"
                       onClick={() => handleDeleteDocument(document.id)}
+                      disabled={isClearingHistory}
                     >
                       ×
                     </button>
@@ -1335,13 +1583,23 @@ function App() {
                 Document text
               </label>
 
-              <button
-                className="secondary-button"
-                onClick={() => pdfInputRef.current?.click()}
-                disabled={isImportingPdf}
-              >
-                {isImportingPdf ? 'Importing PDF…' : '↑ Import PDF'}
-              </button>
+              <div className="import-buttons">
+                <button
+                  className="secondary-button"
+                  onClick={() => pdfInputRef.current?.click()}
+                  disabled={isImportingPdf || isImportingImage}
+                >
+                  {isImportingPdf ? 'Importing PDF…' : '↑ Import PDF'}
+                </button>
+
+                <button
+                  className="secondary-button"
+                  onClick={() => imageInputRef.current?.click()}
+                  disabled={isImportingPdf || isImportingImage}
+                >
+                  {isImportingImage ? 'Recognizing image…' : '▧ Import image'}
+                </button>
+              </div>
 
               <input
                 ref={pdfInputRef}
@@ -1350,7 +1608,35 @@ function App() {
                 hidden
                 onChange={handleImportPdf}
               />
+
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                onChange={handleImportImages}
+              />
             </div>
+
+            {(isImportingImage || isImportingPdf) && (
+              <div className="image-import-progress" role="status" aria-live="polite">
+                <span>{imageImportStatus}</span>
+                <div
+                  className="progress-track"
+                  role="progressbar"
+                  aria-label="Image text recognition progress"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={imageImportProgress}
+                >
+                  <span style={{ width: `${imageImportProgress}%` }} />
+                </div>
+                <span className="help-text">
+                  English OCR runs in your browser. The language model downloads the first time.
+                </span>
+              </div>
+            )}
 
             <textarea
               id="reading-text"

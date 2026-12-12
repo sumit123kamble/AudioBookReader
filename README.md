@@ -1,41 +1,28 @@
-<<<<<<< HEAD
-# Rsbuild project
+# AudioBookReader
+
+Audiora is a browser-based audiobook reader. It imports text from PDFs and
+images, saves documents locally with IndexedDB, and supports browser speech
+voices or the Kokoro local AI voice.
 
 ## Setup
 
-Install the dependencies:
+Install dependencies:
 
 ```bash
 npm install
 ```
 
-## Get started
+## Development
 
-Start the dev server, and the app will be available at [http://localhost:3000](http://localhost:3000).
+Start the development server:
 
 ```bash
 npm run dev
 ```
 
-Build the app for production:
+Build and preview the production app:
 
 ```bash
 npm run build
-```
-
-Preview the production build locally:
-
-```bash
 npm run preview
 ```
-
-## Learn more
-
-To learn more about Rsbuild, check out the following resources:
-
-- [Rsbuild documentation](https://rsbuild.rs) - explore Rsbuild features and APIs.
-- [Rsbuild GitHub repository](https://github.com/web-infra-dev/rsbuild) - your feedback and contributions are welcome!
-=======
-# AudioBookReader
-WebApp for audiobook
->>>>>>> 68ed58b46cc165984b0274fee81fdda105d82ae1

@@ -410,9 +410,28 @@ h2 {
   margin-bottom: 0;
 }
 
+.import-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .pdf-upload-row button:disabled {
   opacity: 0.6;
   cursor: wait;
+}
+
+.image-import-progress {
+  display: grid;
+  gap: 7px;
+  margin: 0 0 12px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.image-import-progress .help-text {
+  margin: 0;
 }
 
 .reading-text {
@@ -823,6 +842,17 @@ h2 {
 .section-heading .muted {
   margin-bottom: 0;
   font-size: 12px;
+}
+
+.clear-history-button {
+  flex-shrink: 0;
+  border-color: #8d5149;
+  color: var(--danger);
+}
+
+.clear-history-button:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: #8d514916;
 }
 
 .empty-state {
